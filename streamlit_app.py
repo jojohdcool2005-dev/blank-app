@@ -11,8 +11,9 @@ import json
 import math
 import os
 import random
+import re
 import time
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
 import requests
@@ -25,7 +26,13 @@ import streamlit.components.v1 as components
 THI = (48.7666, 11.4337)  # THI Ingolstadt (Standardstandort)
 DEFAULT_RADIUS_KM = 5
 EV_MAX_RADIUS_KM = 10  # größere Radien überlasten die kostenlose Overpass-API
-HIST, FAVS = "price_history.csv", "favorites.json"
+FAVS = "favorites.json"
+BNETZA_CACHE, BNETZA_PARQUET = "bnetza_ev_cache.csv", "bnetza_ev_cache.parquet"
+BNETZA_PAGES = [
+    "https://www.bundesnetzagentur.de/DE/Fachthemen/ElektrizitaetundGas/E-Mobilitaet/Ladesaeulenkarte/start.html",
+    "https://www.bundesnetzagentur.de/DE/Fachthemen/ElektrizitaetundGas/E-Mobilitaet/start.html",
+]
+BNETZA_TTL_SEC = 86400  # lokale BNetzA-Datei nach 24 Stunden automatisch aktualisieren
 SUPERPLUS_AUFSCHLAG = 0.10  # Tankerkönig liefert kein Super Plus -> Schätzung: E5 + 0,10 €
 FUELS = {
     "Diesel": "diesel",
@@ -182,58 +189,322 @@ def fetch(lat, lng, key, rad):
     d = r.json()
     if not d.get("ok"):
         raise RuntimeError(d.get("message", "API-Fehler"))
-    stations = d.get("stations", [])
-    try:  # Preisverlauf mitschreiben (nur bei echtem Abruf, nicht aus dem Cache)
-        rows = pd.DataFrame([dict(ts=datetime.now().isoformat(timespec="seconds"), id=s["id"], name=s["name"],
-                                  diesel=s.get("diesel"), e5=s.get("e5"), e10=s.get("e10")) for s in stations])
-        if not rows.empty:
-            rows.to_csv(HIST, mode="a", header=not os.path.exists(HIST), index=False)
+    return d.get("stations", [])
+
+
+def _overpass_bbox(lat, lng, rad_km):
+    """Schnelle Bounding-Box (Süd, West, Nord, Ost) für Overpass statt langsamer around-Suche."""
+    dlat = rad_km / 111.32
+    dlng = rad_km / (111.32 * max(math.cos(math.radians(lat)), 0.1))
+    return lat - dlat, lng - dlng, lat + dlat, lng + dlng
+
+
+def _query_overpass(url, query):
+    r = requests.post(url, data={"data": query}, headers=UA, timeout=5)
+    r.raise_for_status()
+    return r.json()
+
+
+def _query_photon_ev(term, lat, lng, bbox_str):
+    r = requests.get(
+        "https://photon.komoot.io/api/",
+        params={
+            "q": term,
+            "lat": lat,
+            "lon": lng,
+            "bbox": bbox_str,
+            "osm_tag": "amenity:charging_station",
+            "limit": 50,
+        },
+        headers=UA,
+        timeout=6,
+    )
+    r.raise_for_status()
+    return r.json().get("features", [])
+
+
+def _fetch_ev_photon(lat, lng):
+    """Schneller Fallback über OpenStreetMap Photon (~0,2 s), falls Overpass überlastet ist."""
+    s, w, n, e = _overpass_bbox(lat, lng, EV_MAX_RADIUS_KM)
+    bbox_str = f"{w:.4f},{s:.4f},{e:.4f},{n:.4f}"
+    terms = ["Ladesäule", "Ladestation", "Charging", "EnBW", "IONITY", "Tesla"]
+    seen = {}
+    with ThreadPoolExecutor(max_workers=len(terms)) as pool:
+        futures = [pool.submit(_query_photon_ev, t, lat, lng, bbox_str) for t in terms]
+        for fut in as_completed(futures, timeout=7):
+            try:
+                for f in fut.result():
+                    props = f.get("properties", {})
+                    coords = f.get("geometry", {}).get("coordinates", [])
+                    if len(coords) < 2:
+                        continue
+                    oid = props.get("osm_id") or f"{coords[1]:.5f}_{coords[0]:.5f}"
+                    if oid in seen:
+                        continue
+                    street = " ".join(
+                        str(x) for x in [props.get("street"), props.get("housenumber")] if x
+                    )
+                    city = props.get("city") or props.get("locality") or ""
+                    addr = ", ".join(x for x in [street, city] if x) or "Adresse unbekannt"
+                    seen[oid] = dict(
+                        id=f"ev_{oid}",
+                        Tankstelle=props.get("name") or "Ladesäule",
+                        Marke="",
+                        Adresse=addr,
+                        Info="–",
+                        Leistung="–",
+                        lat=float(coords[1]),
+                        lon=float(coords[0]),
+                    )
+            except Exception:
+                continue
+    return list(seen.values())
+
+
+def demo_ev_data(lat, lng):
+    """Notfall-Demo-Ladesäulen, falls alle OpenStreetMap-Dienste gleichzeitig ausfallen."""
+    random.seed(11)
+    samples = [
+        ("Demo Stadtwerke Ladesäule", "Typ 2", "22 kW"),
+        ("Demo EnBW Schnelllader", "CCS, Typ 2", "150 kW"),
+        ("Demo IONITY Ladepark", "CCS", "350 kW"),
+        ("Demo Aral pulse", "CCS, CHAdeMO", "300 kW"),
+        ("Demo Parkhaus Ladepunkt", "Typ 2", "11 kW"),
+    ]
+    out = []
+    for i, (name, info, power) in enumerate(samples):
+        la, lo = lat + random.uniform(-0.025, 0.025), lng + random.uniform(-0.035, 0.035)
+        out.append(dict(
+            id=f"ev_demo_{i}", Tankstelle=name, Marke=name.split()[1],
+            Adresse=f"Ladestraße {i + 1}", Info=info, Leistung=power, lat=la, lon=lo))
+    return out
+
+
+@st.cache_data(ttl=1800, show_spinner="Ladesäulen werden geladen …")
+def _fetch_ev_area(lat_r, lng_r):
+    """Lädt einmalig Ladesäulen im 10-km-Bereich: erst Overpass (parallel, 5 s), dann Photon-Fallback."""
+    s, w, n, e = _overpass_bbox(lat_r, lng_r, EV_MAX_RADIUS_KM)
+    q = f'[out:json][timeout:5];node["amenity"="charging_station"]({s:.4f},{w:.4f},{n:.4f},{e:.4f});out;'
+    data = None
+    pool = ThreadPoolExecutor(max_workers=len(OVERPASS_URLS))
+    futures = [pool.submit(_query_overpass, url, q) for url in OVERPASS_URLS]
+    try:
+        for fut in as_completed(futures, timeout=6):
+            try:
+                data = fut.result()
+                break
+            except Exception:
+                continue
     except Exception:
         pass
-    return stations
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    if data is not None:
+        items = []
+        for elem in data.get("elements", []):
+            t = elem.get("tags", {})
+            sockets = [k.split(":", 2)[1].replace("_", " ").title() for k in t
+                       if k.startswith("socket:") and k.count(":") == 1]
+            if t.get("charging_station:output"):
+                power = t["charging_station:output"]
+            elif t.get("capacity"):
+                power = f'{t["capacity"]} Ladepunkte'
+            else:
+                power = "–"
+            items.append(dict(
+                id=f'ev{elem["id"]}',
+                Tankstelle=t.get("name") or t.get("operator") or "Ladesäule",
+                Marke=t.get("operator") or t.get("network") or "",
+                Adresse=" ".join(x for x in [t.get("addr:street", ""), t.get("addr:housenumber", "")] if x)
+                        or "Adresse unbekannt",
+                Info=", ".join(sockets) or "–",
+                Leistung=power,
+                lat=elem["lat"],
+                lon=elem["lon"],
+            ))
+        return items, "overpass"
+
+    photon_items = _fetch_ev_photon(lat_r, lng_r)
+    if photon_items:
+        return photon_items, "photon"
+
+    return demo_ev_data(lat_r, lng_r), "demo"
 
 
-@st.cache_data(ttl=600, show_spinner="Ladesäulen werden geladen …")
-def fetch_ev(lat, lng, rad):
-    """Ladesäulen über die Overpass-API (OpenStreetMap). Preise sind dort nicht verfügbar."""
-    q = f'[out:json][timeout:20];node["amenity"="charging_station"](around:{rad * 1000},{lat},{lng});out;'
-    data, last_err = None, None
-    for attempt in range(2):  # öffentliche Server sind oft überlastet (502/504) -> Mirrors durchprobieren
-        for url in OVERPASS_URLS:
-            try:
-                r = requests.post(url, data={"data": q}, headers=UA, timeout=25)
-                r.raise_for_status()
-                data = r.json()
+def _find_bnetza_csv_url():
+    """Sucht auf der offiziellen BNetzA-Seite den aktuellen Direktlink zur Ladesäulenregister-CSV."""
+    for page_url in BNETZA_PAGES:
+        try:
+            r = requests.get(page_url, headers=UA, timeout=10)
+            r.raise_for_status()
+            links = re.findall(r'href=["\']([^"\']*Ladesaeulenregister[^"\']*\.csv[^"\']*)["\']', r.text, re.I)
+            if links:
+                u = links[0]
+                return u if u.startswith("http") else f"https://www.bundesnetzagentur.de{u}"
+        except Exception:
+            continue
+    return None
+
+
+def _ensure_bnetza_file():
+    """Lädt die BNetzA-CSV einmalig herunter und aktualisiert sie automatisch nach 24 Stunden."""
+    if os.path.exists(BNETZA_CACHE):
+        age = time.time() - os.path.getmtime(BNETZA_CACHE)
+        if age < BNETZA_TTL_SEC and os.path.getsize(BNETZA_CACHE) > 50_000:
+            return BNETZA_CACHE
+    url = _find_bnetza_csv_url()
+    if not url:
+        return BNETZA_CACHE if os.path.exists(BNETZA_CACHE) else None
+    r = requests.get(url, headers=UA, timeout=30)
+    r.raise_for_status()
+    tmp = f"{BNETZA_CACHE}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(r.content)
+    os.replace(tmp, BNETZA_CACHE)
+    return BNETZA_CACHE
+
+
+def _pick_col(cols, *keywords):
+    for kw in keywords:
+        for c in cols:
+            if kw in c.lower():
+                return c
+    return None
+
+
+@st.cache_data(ttl=BNETZA_TTL_SEC, show_spinner="Bundesnetzagentur-Ladesäulenregister wird geladen …")
+def _load_bnetza_df():
+    """Parst das offizielle BNetzA-Ladesäulenregister in ein schlankes, blitzschnell filterbares DataFrame."""
+    path = _ensure_bnetza_file()
+    if not path:
+        return None
+
+    # Schneller Parquet-Cache (~0,1 s Ladezeit), solange neuer als die CSV-Datei
+    if os.path.exists(BNETZA_PARQUET) and os.path.getmtime(BNETZA_PARQUET) >= os.path.getmtime(path):
+        try:
+            return pd.read_parquet(BNETZA_PARQUET)
+        except Exception:
+            pass
+
+    header_idx = 0
+    with open(path, encoding="cp1252", errors="replace") as f:
+        for i in range(40):
+            line = f.readline()
+            if not line:
                 break
-            except Exception as e:
-                last_err = e
-        if data is not None:
-            break
-        time.sleep(1.5)
-    if data is None:
-        raise RuntimeError("Die Ladesäulen-Server (OpenStreetMap) sind gerade überlastet. "
-                           f"Bitte in einer Minute erneut versuchen. ({last_err})")
-    out = []
-    for e in data.get("elements", []):
-        t = e.get("tags", {})
-        sockets = [k.split(":", 2)[1].replace("_", " ").title() for k in t
-                   if k.startswith("socket:") and k.count(":") == 1]
-        if t.get("charging_station:output"):
-            power = t["charging_station:output"]
-        elif t.get("capacity"):
-            power = f'{t["capacity"]} Ladepunkte'
-        else:
-            power = "–"
-        out.append(dict(
-            id=f'ev{e["id"]}',
-            Tankstelle=t.get("name") or t.get("operator") or "Ladesäule",
-            Marke=t.get("operator") or t.get("network") or "",
-            Adresse=" ".join(x for x in [t.get("addr:street", ""), t.get("addr:housenumber", "")] if x)
-                    or "Adresse unbekannt",
-            km=round(dist_km(lat, lng, e["lat"], e["lon"]), 2),
-            Preis=None, offen=True, Info=", ".join(sockets) or "–", Leistung=power,
-            lat=e["lat"], lon=e["lon"]))
+            low = line.lower()
+            if "betreiber" in low and "breitengrad" in low:
+                header_idx = i
+                break
+
+    raw = pd.read_csv(path, sep=";", skiprows=header_idx, encoding="cp1252", dtype=str, low_memory=False)
+    raw.columns = [str(c).strip() for c in raw.columns]
+    cols = list(raw.columns)
+
+    c_lat = _pick_col(cols, "breitengrad")
+    c_lon = _pick_col(cols, "längengrad", "laengengrad", "langengrad")
+    if not c_lat or not c_lon:
+        return None
+
+    lat_s = pd.to_numeric(raw[c_lat].fillna("").str.replace(",", ".", regex=False).str.strip(), errors="coerce")
+    lon_s = pd.to_numeric(raw[c_lon].fillna("").str.replace(",", ".", regex=False).str.strip(), errors="coerce")
+
+    c_name = _pick_col(cols, "anzeigename", "betreiber")
+    c_op = _pick_col(cols, "betreiber")
+    c_str = _pick_col(cols, "straße", "strasse")
+    c_hnr = _pick_col(cols, "hausnummer")
+    c_plz = _pick_col(cols, "postleitzahl", "plz")
+    c_ort = _pick_col(cols, "ort")
+    c_kw = _pick_col(cols, "nennleistung ladeeinrichtung", "anschlussleistung", "nennleistung")
+    c_cnt = _pick_col(cols, "anzahl ladepunkte")
+    c_id = _pick_col(cols, "ladeeinrichtungs-id", "ladeinrichtungs-id")
+    c_plug1 = _pick_col(cols, "steckertypen1", "steckertyp")
+    c_art = _pick_col(cols, "art der ladeeinrichtung")
+
+    def _s(col):
+        return raw[col].fillna("").astype(str).str.strip() if col else pd.Series("", index=raw.index)
+
+    name = _s(c_name)
+    op = _s(c_op)
+    name = name.where(name != "", op).where(lambda s: s != "", "Ladesäule")
+
+    street = (_s(c_str) + " " + _s(c_hnr)).str.strip()
+    city = (_s(c_plz) + " " + _s(c_ort)).str.strip()
+    addr = street.where(city == "", (street + ", " + city).str.strip(" ,"))
+    addr = addr.where(addr != "", "Adresse unbekannt")
+
+    if c_kw:
+        kw_clean = _s(c_kw).str.replace(",", ".", regex=False)
+        power = kw_clean.where(kw_clean == "", kw_clean + " kW")
+    else:
+        power = pd.Series("", index=raw.index)
+    if c_cnt:
+        cnt = _s(c_cnt)
+        power = power.where(cnt == "", (power + " (" + cnt + " LP)").str.strip())
+    power = power.where(power != "", "–")
+
+    info = _s(c_plug1)
+    if c_art:
+        art = _s(c_art)
+        info = info.where(info != "", art)
+    info = info.where(info != "", "–")
+
+    ids = ("bnetza_" + _s(c_id)) if c_id else pd.Series([f"bnetza_{i}" for i in range(len(raw))], index=raw.index)
+
+    out = pd.DataFrame(dict(
+        id=ids, Tankstelle=name, Marke=op, Adresse=addr,
+        Info=info, Leistung=power, lat=lat_s, lon=lon_s,
+    ))
+    out = out.dropna(subset=["lat", "lon"]).reset_index(drop=True)
+    try:
+        out.to_parquet(BNETZA_PARQUET, index=False)
+    except Exception:
+        pass
     return out
+
+
+def _fetch_ev_bnetza(lat, lng, rad):
+    df_all = _load_bnetza_df()
+    if df_all is None or df_all.empty:
+        return []
+    s, w, n, e = _overpass_bbox(lat, lng, rad)
+    sub = df_all[(df_all.lat >= s) & (df_all.lat <= n) & (df_all.lon >= w) & (df_all.lon <= e)]
+    if sub.empty:
+        return []
+    out = []
+    for r in sub.itertuples(index=False):
+        km = dist_km(lat, lng, r.lat, r.lon)
+        if km <= rad:
+            out.append(dict(
+                id=r.id, Tankstelle=r.Tankstelle, Marke=r.Marke, Adresse=r.Adresse,
+                km=round(km, 2), Preis=None, offen=True, Info=r.Info, Leistung=r.Leistung,
+                lat=r.lat, lon=r.lon,
+            ))
+    return out
+
+
+def fetch_ev(lat, lng, rad):
+    """Ladesäulen: primär BNetzA-Register (vollständig & blitzschnell), sonst Overpass -> Photon -> Demo."""
+    try:
+        bnetza_rows = _fetch_ev_bnetza(lat, lng, rad)
+        if bnetza_rows:
+            return bnetza_rows, "bnetza"
+    except Exception:
+        pass
+
+    items, source = _fetch_ev_area(round(lat, 3), round(lng, 3))
+    out = []
+    for item in items:
+        km = dist_km(lat, lng, item["lat"], item["lon"])
+        if km > rad:
+            continue
+        row = dict(item)
+        row["km"] = round(km, 2)
+        row["Preis"] = None
+        row["offen"] = True
+        out.append(row)
+    return out, source
 
 
 def price_of(s, fuel):
@@ -255,11 +526,12 @@ def leaflet_map(rows, selected, center, height=480):
             extra += f'<br>Anschlüsse: {html.escape(str(r["Info"]))}'
         if r.get("Leistung") and r["Leistung"] != "–":
             extra += f'<br>Leistung: {html.escape(str(r["Leistung"]))}'
-        popup = (f'<b>{html.escape(str(r["Tankstelle"]))}</b><br>{html.escape(str(r["Adresse"]))}{preis}{extra}'
+        fav_badge = " ⭐" if r.get("⭐") else ""
+        popup = (f'<b>{html.escape(str(r["Tankstelle"]))}{fav_badge}</b><br>{html.escape(str(r["Adresse"]))}{preis}{extra}'
                  f'<br><a href="{nav_url(r["lat"], r["lon"])}" target="_blank" rel="noopener" '
                  f'style="display:inline-block;margin-top:6px;padding:6px 10px;background:#1a73e8;color:#fff;'
                  f'border-radius:6px;text-decoration:none;font-weight:600">🧭 Navigation starten</a>')
-        pts.append(dict(lat=r["lat"], lon=r["lon"], popup=popup, sel=(i == selected)))
+        pts.append(dict(lat=r["lat"], lon=r["lon"], popup=popup, sel=(i == selected), fav=bool(r.get("⭐"))))
     data = json.dumps(pts).replace("</", "<\\/")
     page = f"""
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
@@ -274,7 +546,9 @@ L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
 L.circleMarker(center, {{radius: 6, color: '#d93025', fillOpacity: 0.9}}).addTo(map).bindTooltip('Suchort');
 let selMarker = null;
 pts.forEach(p => {{
-  const m = L.marker([p.lat, p.lon]).addTo(map).bindPopup(p.popup);
+  const m = p.fav
+    ? L.circleMarker([p.lat, p.lon], {{radius: 9, color: '#b45309', fillColor: '#facc15', fillOpacity: 0.95, weight: 2}}).addTo(map).bindPopup(p.popup)
+    : L.marker([p.lat, p.lon]).addTo(map).bindPopup(p.popup);
   if (p.sel) selMarker = m;
 }});
 if (selMarker) {{
@@ -330,24 +604,34 @@ try:  # optional: Browser-Standort (pip install streamlit-geolocation)
 except ImportError:
     pass
 st.sidebar.caption(f"📍 {place_name}")
-st.sidebar.caption("Daten: Tankerkönig.de (CC BY 4.0), © OpenStreetMap-Mitwirkende")
+st.sidebar.caption("Daten: Tankerkönig.de, Bundesnetzagentur (CC BY 4.0), © OpenStreetMap-Mitwirkende")
 
 # ---------------------------------------------------------------------------
 # Daten laden
 # ---------------------------------------------------------------------------
-eff_radius = min(radius, EV_MAX_RADIUS_KM) if is_ev else radius
+eff_radius = radius
+ev_source = None
 if is_ev:
     try:
-        rows = fetch_ev(lat, lng, eff_radius)
+        rows, ev_source = fetch_ev(lat, lng, eff_radius)
+        if ev_source == "photon":
+            st.info("ℹ️ Die OpenStreetMap-Overpass-Server sind gerade überlastet – Ladesäulen werden über den schnelleren OSM-Photon-Dienst angezeigt (ohne Leistungsangaben).")
+        elif ev_source == "demo":
+            st.warning("Die Ladesäulen-Server sind gerade nicht erreichbar – es werden Demo-Ladesäulen angezeigt.")
     except Exception as e:
         st.error(f"Ladesäulen konnten nicht geladen werden: {e}")
         rows = []
 else:
-    try:
-        stations = fetch(lat, lng, get_key(), radius)
-    except Exception as e:
-        st.error(f"Abruf fehlgeschlagen: {e} – es werden Demo-Daten angezeigt.")
+    api_key = get_key()
+    if not api_key:
+        st.info("Kein Tankerkönig API-Key eingetragen – es werden Demo-Daten angezeigt.")
         stations = demo_data(lat, lng)
+    else:
+        try:
+            stations = fetch(lat, lng, api_key, radius)
+        except Exception as e:
+            st.error(f"Abruf fehlgeschlagen: {e} – es werden Demo-Daten angezeigt.")
+            stations = demo_data(lat, lng)
     rows = [dict(id=s["id"], Tankstelle=s["name"], Marke=s.get("brand"),
                  Adresse=f'{s.get("street", "")} {s.get("houseNumber", "")}, {s.get("place", "")}'.strip(" ,"),
                  km=round(s["dist"], 2), Preis=price_of(s, fuel), offen=s.get("isOpen", True),
@@ -364,8 +648,10 @@ df["Label"] = df["Tankstelle"].astype(str) + " – " + df["Adresse"].astype(str)
 sig = f"{fuel}_{round(lat, 3)}_{round(lng, 3)}_{radius}"  # ändert sich bei neuer Suche -> Auswahl wird zurückgesetzt
 
 st.title(f"{'Ladesäulen' if is_ev else 'Günstigste Tankstellen'} im Umkreis von {eff_radius} km – {fuel_label}")
-if is_ev and radius > EV_MAX_RADIUS_KM:
-    st.caption(f"ℹ️ Für Ladesäulen ist der Umkreis auf {EV_MAX_RADIUS_KM} km begrenzt.")
+if is_ev and ev_source == "bnetza":
+    st.caption("ℹ️ Quelle: Offizielles Ladesäulenregister der Bundesnetzagentur (lokal zwischengespeichert, automatische Aktualisierung alle 24 Std.).")
+elif is_ev and radius > EV_MAX_RADIUS_KM:
+    st.caption(f"ℹ️ Für OpenStreetMap-Ladesäulen ist der Umkreis auf {EV_MAX_RADIUS_KM} km begrenzt.")
 if fuel == "superplus":
     st.caption("ℹ️ Tankerkönig liefert keine Super-Plus-Preise. Angezeigt wird eine Schätzung: "
                f"Super E5 + {SUPERPLUS_AUFSCHLAG:.2f} €.")
@@ -387,63 +673,247 @@ else:
     c3.metric("Entfernung", f"{best.km} km")
     c4.metric("Ø Preis im Umkreis", f"{df.Preis.mean():.3f} €")
 
-tab1, tab2, tab3, tab4 = st.tabs(["Liste & Karte", "Favoriten", "Preisverlauf", "Lohnt sich der Umweg?"])
+if "favs" not in st.session_state:
+    st.session_state["favs"] = load_favs()
+
+
+def toggle_fav(sid):
+    favs = list(st.session_state["favs"])
+    if sid in favs:
+        favs.remove(sid)
+    else:
+        favs.append(sid)
+    st.session_state["favs"] = sorted(set(favs))
+    save_favs(st.session_state["favs"])
+
+
+saved_set = set(st.session_state["favs"])
+df["⭐"] = df["id"].isin(saved_set)
+fav_count_here = int(df["⭐"].sum())
+fav_tab_label = f"⭐ Favoriten ({fav_count_here})" if fav_count_here else "⭐ Favoriten"
+
+tab1, tab2, tab3, tab4 = st.tabs(["Liste & Karte", fav_tab_label, "Preisvergleich & Statistik", "Lohnt sich der Umweg?"])
 
 # ---------- Liste & Karte ----------
 with tab1:
     left, right = st.columns([3, 2])
-    cols = ["Tankstelle", "Adresse", "km"] + (["Info", "Leistung"] if is_ev else ["Preis", "offen"])
+    cols = ["⭐", "Tankstelle", "Adresse", "km"] + (["Info", "Leistung"] if is_ev else ["Preis", "offen"])
     with left:
-        st.caption("👆 Zeile anklicken – die Karte zoomt zur Auswahl. Im Marker-Popup startet "
-                   "„Navigation starten“ die Route.")
-        event = st.dataframe(
-            df[cols], hide_index=True, on_select="rerun", selection_mode="single-row",
-            key=f"table_{sig}", **STRETCH,
-            column_config={"Preis": st.column_config.NumberColumn(format="%.3f €"),
-                           "km": st.column_config.NumberColumn("Entfernung (km)")})
-    rows_sel = event.selection.rows if event and event.selection else []
-    sel = rows_sel[0] if rows_sel and rows_sel[0] < len(df) else None
+        st.caption("☑️ Häkchen in der ⭐-Spalte setzen, um Stationen direkt zu favorisieren.")
+        edited = st.data_editor(
+            df[cols],
+            hide_index=True,
+            disabled=[c for c in cols if c != "⭐"],
+            key=f"editor_{sig}",
+            **STRETCH,
+            column_config={
+                "⭐": st.column_config.CheckboxColumn("⭐", help="Anklicken zum Favorisieren", width="small"),
+                "Preis": st.column_config.NumberColumn(format="%.3f €"),
+                "km": st.column_config.NumberColumn("Entfernung (km)"),
+            },
+        )
+        new_here_favs = set(df.loc[edited["⭐"].fillna(False).to_numpy(), "id"])
+        old_here_favs = saved_set & set(df["id"])
+        if new_here_favs != old_here_favs:
+            st.session_state["favs"] = sorted((saved_set - set(df["id"])) | new_here_favs)
+            save_favs(st.session_state["favs"])
+            st.rerun()
+
     with right:
+        sel_options = [None] + df.index.tolist()
+        sel = st.selectbox(
+            "Station auf der Karte fokussieren",
+            sel_options,
+            format_func=lambda i: "Alle anzeigen …" if i is None else f"{'⭐ ' if df.at[i, '⭐'] else ''}{df.at[i, 'Label']} ({df.at[i, 'km']} km)",
+            key=f"map_sel_{sig}",
+        )
         leaflet_map(df.to_dict("records"), sel, (lat, lng))
         if sel is not None:
             r = df.iloc[sel]
-            st.link_button(f"🧭 Navigation zu {r.Tankstelle} starten", nav_url(r.lat, r.lon),
-                           type="primary", **STRETCH)
+            is_fav = r.id in saved_set
+            b1, b2 = st.columns(2)
+            with b1:
+                if st.button(
+                    "⭐ Aus Favoriten entfernen" if is_fav else "☆ Als Favorit speichern",
+                    key=f"star_{sig}_{r.id}",
+                    type="secondary" if is_fav else "primary",
+                    **STRETCH,
+                ):
+                    toggle_fav(r.id)
+                    st.rerun()
+            with b2:
+                st.link_button("🧭 Navigation starten", nav_url(r.lat, r.lon),
+                               type="primary", **STRETCH)
 
 # ---------- Favoriten (werden über die Station-ID gespeichert, bleiben bei Ortswechsel erhalten) ----------
 with tab2:
-    saved = load_favs()
-    here = set(df.id)
-    labels = dict(zip(df.id, df.Label))
-    favs = st.multiselect("Favoriten wählen", df.id.tolist(), [f for f in saved if f in here],
-                          format_func=lambda i: labels.get(i, i), key=f"favs_{sig}")
-    merged = sorted(set(favs) | {f for f in saved if f not in here})
-    if merged != sorted(saved):
-        save_favs(merged)
-    show = ["Tankstelle", "Adresse", "km"] + ([] if is_ev else ["Preis"])
-    st.dataframe(df[df.id.isin(favs)][show], hide_index=True, **STRETCH,
-                 column_config={"Preis": st.column_config.NumberColumn(format="%.3f €")})
-
-# ---------- Preisverlauf ----------
-with tab3:
-    if is_ev:
-        st.info("Für Ladesäulen gibt es keinen Preisverlauf (keine Preisdaten verfügbar).")
+    fav_df = df[df["⭐"]].reset_index(drop=True)
+    if fav_df.empty:
+        st.info("Noch keine Favoriten in diesem Umkreis. Setze im Reiter „Liste & Karte“ einfach ein Häkchen in der **⭐-Spalte**.")
     else:
-        idx = st.selectbox("Tankstelle", df.index, format_func=lambda i: df.at[i, "Label"], key=f"hist_{sig}")
-        sid = df.at[idx, "id"]
-        hist_col = "e5" if fuel == "superplus" else fuel
+        show = ["⭐", "Tankstelle", "Adresse", "km"] + (["Info", "Leistung"] if is_ev else ["Preis", "offen"])
+        f_left, f_right = st.columns([3, 2])
+        with f_left:
+            st.caption("☑️ Häkchen entfernen, um eine Station wieder aus den Favoriten zu löschen.")
+            fav_edited = st.data_editor(
+                fav_df[show],
+                hide_index=True,
+                disabled=[c for c in show if c != "⭐"],
+                key=f"fav_editor_{sig}",
+                **STRETCH,
+                column_config={
+                    "⭐": st.column_config.CheckboxColumn("⭐", help="Häkchen entfernen zum Löschen", width="small"),
+                    "Preis": st.column_config.NumberColumn(format="%.3f €"),
+                    "km": st.column_config.NumberColumn("Entfernung (km)"),
+                },
+            )
+            kept_favs = set(fav_df.loc[fav_edited["⭐"].fillna(False).to_numpy(), "id"])
+            removed_favs = set(fav_df["id"]) - kept_favs
+            if removed_favs:
+                st.session_state["favs"] = sorted(saved_set - removed_favs)
+                save_favs(st.session_state["favs"])
+                st.rerun()
+        with f_right:
+            fav_sel_options = [None] + fav_df.index.tolist()
+            fav_sel = st.selectbox(
+                "Favorit auf der Karte fokussieren",
+                fav_sel_options,
+                format_func=lambda i: "Alle Favoriten anzeigen …" if i is None else f"⭐ {fav_df.at[i, 'Label']} ({fav_df.at[i, 'km']} km)",
+                key=f"fav_map_sel_{sig}",
+            )
+            leaflet_map(fav_df.to_dict("records"), fav_sel, (lat, lng))
+            if fav_sel is not None:
+                fr = fav_df.iloc[fav_sel]
+                st.link_button(f"🧭 Navigation zu {fr.Tankstelle} starten", nav_url(fr.lat, fr.lon),
+                               type="primary", **STRETCH)
+
+# ---------- Preisvergleich & Statistik ----------
+with tab3:
+    st.subheader("🔍 Direkter Vergleich ab deinem genauen Standort")
+    addr_col, lit_col, cons_col = st.columns([2.4, 1, 1])
+    with addr_col:
+        exact_addr = st.text_input(
+            "Genauer Startstandort (optional, z. B. Straße & Hausnummer)",
+            value="",
+            placeholder=f"Aktuell: {place_name} – hier genaue Adresse eingeben …",
+            key=f"cmp_addr_{sig}",
+        )
+    with lit_col:
+        cmp_liters = st.number_input("Tankmenge (Liter)", 5.0, 120.0, 50.0, key=f"cmp_lit_{sig}", disabled=is_ev)
+    with cons_col:
+        cmp_cons = st.number_input("Verbrauch (l/100 km)", 2.0, 20.0, 7.0, key=f"cmp_cons_{sig}", disabled=is_ev)
+
+    cmp_lat, cmp_lng, cmp_label = lat, lng, place_name
+    if exact_addr.strip():
         try:
-            h = pd.read_csv(HIST, parse_dates=["ts"]) if os.path.exists(HIST) else None
-        except Exception:
-            h = None
-        if h is None:
-            st.info("Noch kein Preisverlauf gespeichert (nur bei echten API-Abrufen).")
-        else:
-            h = h[h["id"] == sid].set_index("ts")[[hist_col]].dropna()
-            if len(h) > 1:
-                st.line_chart(h, y=hist_col)
+            g_cmp = geocode(exact_addr.strip())
+            if g_cmp:
+                cmp_lat, cmp_lng, cmp_label = g_cmp
             else:
-                st.info("Noch zu wenige Messpunkte – die App speichert bei jedem Abruf (alle 5 Min.) einen Preis.")
+                st.warning("Adresse nicht gefunden – es wird dein aktueller Suchort verwendet.")
+        except Exception as e:
+            st.warning(f"Adresssuche fehlgeschlagen ({e}) – es wird dein aktueller Suchort verwendet.")
+    st.caption(f"📍 Berechnung ab: **{cmp_label}**")
+
+    default_sel = df.index[: min(3, len(df))].tolist()
+    picked = st.multiselect(
+        f"Wähle 2 bis 3 {'Ladesäulen' if is_ev else 'Tankstellen'} zum Vergleichen",
+        df.index.tolist(),
+        default=default_sel,
+        max_selections=3,
+        format_func=lambda i: f"{df.at[i, 'Label']} ({df.at[i, 'km']} km"
+                              + (f", {df.at[i, 'Preis']:.3f} €)" if not is_ev else ")"),
+        key=f"cmp_pick_{sig}",
+    )
+
+    if not picked:
+        st.info("Bitte wähle oben mindestens eine Station aus der Liste aus.")
+    else:
+        cmp_df = df.loc[picked].copy().reset_index(drop=True)
+        cmp_df["km_start"] = [round(dist_km(cmp_lat, cmp_lng, r.lat, r.lon), 2) for r in cmp_df.itertuples()]
+        cmp_df["fahrstrecke_km"] = (cmp_df["km_start"] * 1.3).round(1)
+
+        card_cols = st.columns(len(cmp_df))
+        if is_ev:
+            min_km = cmp_df["km_start"].min()
+            for col, r in zip(card_cols, cmp_df.itertuples()):
+                with col:
+                    with st.container(border=True):
+                        st.markdown(f"**{r.Tankstelle}**")
+                        st.caption(r.Adresse)
+                        is_nearest = r.km_start <= min_km + 1e-6
+                        delta_km = "Am nächsten" if is_nearest else f"+{r.km_start - min_km:.2f} km"
+                        st.metric("Entfernung (Luftlinie)", f"{r.km_start:.2f} km", delta=delta_km,
+                                  delta_color="normal" if is_nearest else "inverse")
+                        st.write(f"🚗 ca. **{r.fahrstrecke_km:.1f} km** Fahrstrecke")
+                        st.write(f"⚡ Leistung: **{r.Leistung}**")
+                        st.write(f"🔌 Anschlüsse: {r.Info}")
+                        st.link_button("🧭 Navigation starten", nav_url(r.lat, r.lon), **STRETCH)
+
+            st.markdown("#### Entfernungsvergleich (km)")
+            st.bar_chart(cmp_df.set_index("Tankstelle")[["km_start"]].rename(columns={"km_start": "Entfernung (km)"}))
+        else:
+            cmp_df["fill_cost"] = cmp_df["Preis"] * cmp_liters
+            # Hin- und Rückfahrt (fahrstrecke_km * 2) als Spritkosten
+            cmp_df["drive_cost"] = (cmp_df["fahrstrecke_km"] * 2) * (cmp_cons / 100.0) * cmp_df["Preis"]
+            cmp_df["total_cost"] = cmp_df["fill_cost"] + cmp_df["drive_cost"]
+
+            best_eff = cmp_df.loc[cmp_df["total_cost"].idxmin()]
+            worst_eff = cmp_df.loc[cmp_df["total_cost"].idxmax()]
+            if len(cmp_df) > 1:
+                net_save = worst_eff["total_cost"] - best_eff["total_cost"]
+                st.success(
+                    f"🏆 **Beste Wahl inkl. Anfahrt & Verbrauch ({cmp_cons:.1f} l/100 km):** "
+                    f"**{best_eff['Tankstelle']}** ({best_eff['total_cost']:.2f} € gesamt – "
+                    f"spart effektiv **{net_save:.2f} €** gegenüber {worst_eff['Tankstelle']})."
+                )
+
+            min_total = cmp_df["total_cost"].min()
+            for col, r in zip(card_cols, cmp_df.itertuples()):
+                with col:
+                    with st.container(border=True):
+                        st.markdown(f"**{r.Tankstelle}**")
+                        st.caption(r.Adresse)
+                        diff_tot = r.total_cost - min_total
+                        is_best = diff_tot <= 0.005
+                        delta_txt = "Effektiv günstigste" if is_best else f"+{diff_tot:.2f} € gesamt"
+                        st.metric("Effektiv gesamt (inkl. Fahrt)", f"{r.total_cost:.2f} €", delta=delta_txt,
+                                  delta_color="normal" if is_best else "inverse")
+                        st.write(f"🏷️ Literpreis: **{r.Preis:.3f} €/L** · Tankfüllung ({cmp_liters:.0f} L): **{r.fill_cost:.2f} €**")
+                        st.write(f"🚗 Hin & Rück (~{r.fahrstrecke_km * 2:.1f} km): **{r.drive_cost:.2f} €** Anfahrtskosten")
+                        st.write(f"📏 Entfernung: **{r.km_start:.2f} km** Luftlinie · {'🟢 Geöffnet' if r.offen else '🔴 Geschlossen'}")
+                        st.link_button("🧭 Navigation starten", nav_url(r.lat, r.lon), **STRETCH)
+
+            st.markdown("#### Effektive Gesamtkosten im Vergleich (€ für Tankfüllung + Hin-/Rückfahrt)")
+            st.bar_chart(
+                cmp_df.set_index("Tankstelle")[["fill_cost", "drive_cost"]].rename(
+                    columns={"fill_cost": "Tankfüllung (€)", "drive_cost": "Anfahrtskosten (€)"}
+                )
+            )
+
+    st.divider()
+    st.subheader(f"📊 Umkreis-Statistik ({eff_radius} km)")
+    if is_ev:
+        kw_vals = pd.to_numeric(df["Leistung"].str.extract(r"(\d+(?:\.\d+)?)")[0], errors="coerce")
+        fast_cnt = int((kw_vals >= 50).sum())
+        normal_cnt = int((kw_vals < 50).sum())
+        s1, s2, s3 = st.columns(3)
+        s1.metric("Ladesäulen gesamt", len(df))
+        s2.metric("Schnelllader (≥ 50 kW)", fast_cnt)
+        s3.metric("Normallader (< 50 kW)", normal_cnt)
+    else:
+        p_min, p_avg, p_max = df["Preis"].min(), df["Preis"].mean(), df["Preis"].max()
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Günstigster Preis", f"{p_min:.3f} €")
+        s2.metric("Durchschnitt", f"{p_avg:.3f} €")
+        s3.metric("Teuerster Preis", f"{p_max:.3f} €")
+        s4.metric(f"Max. Ersparnis ({cmp_liters:.0f} L)", f"{(p_max - p_min) * cmp_liters:.2f} €")
+
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Kosten / 100 km (günstigste)", f"{p_min * cmp_cons:.2f} €")
+        k2.metric("Kosten / 100 km (Ø Umkreis)", f"{p_avg * cmp_cons:.2f} €",
+                  delta=f"+{(p_avg - p_min) * cmp_cons:.2f} €", delta_color="inverse")
+        k3.metric(f"Reichweite ({cmp_liters:.0f} L)", f"{(cmp_liters / cmp_cons) * 100:.0f} km")
 
 # ---------- Lohnt sich der Umweg? ----------
 with tab4:
